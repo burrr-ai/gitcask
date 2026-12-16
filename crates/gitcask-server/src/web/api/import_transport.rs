@@ -189,6 +189,16 @@ async fn relay(State(state): State<RelayState>, request: Request<Body>) -> Respo
             upstream = upstream.header("git-protocol", protocol);
         }
         if !listing {
+            // Git compresses larger upload-pack negotiations (many pinned tips).
+            // Keep the body opaque and allow only the encoding Git actually uses.
+            let mut encodings = request.headers().get_all("content-encoding").iter();
+            if let Some(encoding) = encodings.next() {
+                if !encoding.as_bytes().eq_ignore_ascii_case(b"gzip") || encodings.next().is_some()
+                {
+                    return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+                }
+                upstream = upstream.header("content-encoding", "gzip");
+            }
             upstream = upstream.header("content-type", "application/x-git-upload-pack-request");
             upstream = upstream.body(
                 to_bytes(request.into_body(), 1024 * 1024)
@@ -520,6 +530,57 @@ mod tls_tests {
         .await;
         result.unwrap_or_else(|e: ApiError| e.into_response())
     }
+    #[tokio::test]
+    async fn upload_pack_preserves_gzip_without_forwarding_credentials() -> Result<()> {
+        use async_compression::tokio::write::GzipEncoder;
+
+        let source = origin(Router::new().route(
+            "/source/git-upload-pack",
+            post(|request: Request<Body>| async move {
+                let headers = request.headers();
+                if headers.get("content-encoding").is_none_or(|v| v != "gzip")
+                    || headers.contains_key("authorization")
+                    || headers.contains_key("cookie")
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                (
+                    [("content-type", "application/x-git-upload-pack-result")],
+                    request.into_body(),
+                )
+                    .into_response()
+            }),
+        ))
+        .await?;
+        let relay = Relay::with_client(source.url.clone(), source.client.clone(), 1024 * 1024)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let url = format!("{}/git-upload-pack", relay.url);
+        let mut encoder = GzipEncoder::new(Vec::new());
+        encoder
+            .write_all(&b"want 0123456789012345678901234567890123456789\n".repeat(32))
+            .await?;
+        encoder.shutdown().await?;
+        let body = encoder.into_inner();
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let request = || client.post(&url).header("content-encoding", "gzip");
+        let response = request()
+            .header("authorization", "Bearer local-only")
+            .header("cookie", "local=only")
+            .body(body.clone())
+            .send()
+            .await?;
+        ensure!(response.status() == StatusCode::OK);
+        ensure!(response.bytes().await? == body);
+        for invalid in [
+            request().header("content-encoding", "gzip"),
+            client.post(&url).header("content-encoding", "br"),
+        ] {
+            ensure!(invalid.send().await?.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synthetic_tls_git_preserves_pinned_history_and_refuses_redirects() -> Result<()> {
         let source = tempfile::tempdir()?;

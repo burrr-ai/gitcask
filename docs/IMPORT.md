@@ -119,7 +119,10 @@ rejected. No environment proxy is used. All redirects are refused, including
 same-origin redirects: callers must provide the canonical smart-HTTP Git URL.
 Dumb HTTP fallback is unsupported. Git sees only a scoped loopback relay exposing
 GET info/refs and POST upload-pack; arbitrary paths, receive-pack and headers are
-not forwarded. Authorization and cookies cannot reach the source.
+not forwarded. Authorization and cookies cannot reach the source. For large
+negotiations Git may gzip the upload-pack request. The relay preserves the
+compressed bytes and a single gzip content encoding. It rejects other or
+stacked encodings before contacting the source.
 
 Git runs with a cleared environment, no system/global config, credential helpers,
 replace objects, auto-maintenance, hooks or non-HTTP protocols. Only isolated
