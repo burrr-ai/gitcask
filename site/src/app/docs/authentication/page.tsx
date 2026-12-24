@@ -28,7 +28,7 @@ issuer = "https://issuer.example"        # exact iss; required in jwt mode
 # audience = "gitcask"                   # optional exact member of aud
 leeway = "60s"                           # exp/iat/nbf clock skew`
 
-const INTROSPECT_ANSWER = `{"active":true,"principal":"user:42","scopes":["acme/*:read"],"ttl":30}`
+const INTROSPECT_ANSWER = `{"active":true,"principal":"user:42","scopes":["acme/web:read"],"ttl":30}`
 
 const TOKEN_COMMANDS = `# once: an Ed25519 key pair (never overwrites existing files)
 gitcask --config gitcask.toml token keygen \\
@@ -167,11 +167,15 @@ export default function AuthenticationPage() {
           <Flow
             steps={[
               { label: 'Basic password or Bearer', tone: 'quiet' },
-              { label: 'POST url {"token":"…"}', tone: 'brand', code: true },
+              { label: 'POST {"token":"…","repository":"acme/web"}', tone: 'brand', code: true },
               { label: 'active, principal, scopes, ttl', code: true },
             ]}
           />
         </div>
+        <p>
+          Repository checks send a lowercase <code>owner/repo</code> without the trailing <code>.git</code>.
+          Authentication-only requests send just <code>token</code>.
+        </p>
         <CodeBlock code={INTROSPECT_ANSWER} lang="json" title="200 answer" />
         <SpecTable
           columns={['Key or limit', 'Default', 'Bound']}
@@ -179,7 +183,7 @@ export default function AuthenticationPage() {
             [<code key="k">cache_ttl</code>, <code key="v">30s</code>, <>≤ 10m; <code>0s</code> disables positive caching</>],
             [<code key="k">negative_cache_ttl</code>, <code key="v">3s</code>, <><code>0s</code> disables negative caching</>],
             [<code key="k">timeout</code>, <code key="v">2s</code>, '> 0s and ≤ 10s'],
-            ['Cached answers', '10,000 per instance, FIFO', 'Keyed by SHA-256, never raw tokens'],
+            ['Cached answers', '10,000 per instance, FIFO', 'SHA-256 key for the token and optional repository'],
             ['Answer body', '64 KiB', <>Larger answers are a service failure: 503</>],
           ]}
         />

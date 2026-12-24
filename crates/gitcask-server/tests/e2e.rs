@@ -805,8 +805,7 @@ fn jwt_repo_url(server: &str, token: &str) -> anyhow::Result<String> {
 
 struct FakeIntrospector {
     url: String,
-    tokens:
-        std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    tokens: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     shutdown: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
@@ -815,7 +814,7 @@ impl FakeIntrospector {
     async fn start() -> anyhow::Result<Self> {
         let tokens = std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::<
             String,
-            serde_json::Value,
+            Vec<String>,
         >::new()));
         let table = tokens.clone();
         // Cargo's harmless test variable avoids process-global env mutation.
@@ -840,11 +839,27 @@ impl FakeIntrospector {
                             .get("token")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default();
-                        let answer = table
-                            .lock()
-                            .get(token)
-                            .cloned()
-                            .unwrap_or_else(|| serde_json::json!({"active": false}));
+                        let repository = body.get("repository");
+                        if token == "global" && repository.is_some() {
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(serde_json::json!({})),
+                            );
+                        }
+                        let tokens = table.lock();
+                        let answer = match tokens.get(token) {
+                            Some(grants) => {
+                                let scopes: Vec<_> = grants
+                                    .iter()
+                                    .filter(|scope| {
+                                        scope.rsplit_once(':').map(|(name, _)| name)
+                                            == repository.and_then(serde_json::Value::as_str)
+                                    })
+                                    .collect();
+                                serde_json::json!({"active": true, "principal": format!("user:{token}"), "scopes": scopes})
+                            }
+                            None => serde_json::json!({"active": false}),
+                        };
                         (axum::http::StatusCode::OK, axum::Json(answer))
                     }
                 },
@@ -869,7 +884,10 @@ impl FakeIntrospector {
     }
 
     fn grant(&self, token: &str, scopes: &[&str]) {
-        self.tokens.lock().insert(token.into(), serde_json::json!({"active": true, "principal": format!("user:{token}"), "scopes": scopes}));
+        self.tokens.lock().insert(
+            token.into(),
+            scopes.iter().map(|scope| (*scope).into()).collect(),
+        );
     }
 
     async fn stop(self) -> TestResult {
@@ -883,19 +901,53 @@ impl FakeIntrospector {
 async fn introspect_push_clone_permissions_revocation_and_outage() -> TestResult {
     let fake = FakeIntrospector::start().await?;
     fake.grant("write", &["introspect/r:write"]);
-    fake.grant("read", &["introspect/*:read"]);
-    fake.grant("admin", &["introspect/*:admin"]);
+    fake.grant("read", &["introspect/r:read"]);
+    fake.grant("admin", &["introspect/r:admin", "introspect/delete:admin"]);
     fake.grant("empty", &[]);
     fake.grant("cached", &["introspect/r:read"]);
+    fake.grant("mixed-case", &["introspect/mixed:write"]);
+    fake.grant("global", &[]);
     let url = fake.url.clone();
     let server = Server::start_with_tweak(move |config| {
         config.server.auth_mode = gitcask_config::AuthMode::Introspect;
+        config.server.public_docs = false;
         config.auth.introspect.url = url;
         config.auth.introspect.secret_env = "CARGO_PKG_NAME".into();
         config.auth.introspect.cache_ttl = Duration::from_secs(1);
     })
     .await?;
     let client = reqwest::Client::new();
+    expect_auth_status(
+        client
+            .put(format!("{}/Introspect/MiXeD.GIT", server.base_url))
+            .bearer_auth("mixed-case"),
+        201,
+    )
+    .await?;
+    for path in ["/api/v1", "/metrics", "/openapi.json"] {
+        expect_auth_status(
+            client
+                .get(format!("{}{path}", server.base_url))
+                .bearer_auth("global"),
+            200,
+        )
+        .await?;
+    }
+    expect_auth_status(
+        client
+            .post(format!("{}/_events/notify", server.base_url))
+            .bearer_auth("global"),
+        404, // Authentication succeeds, but this instance has no events bridge.
+    )
+    .await?;
+    expect_auth_status(
+        client.post(format!("{}/_events/notify", server.base_url)),
+        401,
+    )
+    .await?;
+    let invalid_repo = format!("{}/introspect/.git/api/refs", server.base_url);
+    expect_auth_status(client.get(&invalid_repo).bearer_auth("global"), 404).await?;
+    expect_auth_status(client.get(&invalid_repo).bearer_auth("unknown"), 401).await?;
     let repo = format!("{}/introspect/r.git", server.base_url);
     let refs = format!("{repo}/info/refs?service=git-upload-pack");
     let no_token = client
@@ -1064,8 +1116,8 @@ async fn expect_auth_status(request: reqwest::RequestBuilder, expected: u16) -> 
 async fn combined_auth_scenario() -> TestResult {
     let fake = FakeIntrospector::start().await?;
     fake.grant("write", &["introspect/r:write"]);
-    fake.grant("read", &["introspect/*:read"]);
-    fake.grant("admin", &["introspect/*:admin"]);
+    fake.grant("read", &["introspect/r:read"]);
+    fake.grant("admin", &["introspect/r:admin", "introspect/delete:admin"]);
     fake.grant("empty", &[]);
     let url = fake.url.clone();
     let server = Server::start_with_tweak(move |config| {

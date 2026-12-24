@@ -27,7 +27,13 @@ class Handler(BaseHTTPRequestHandler):
         )
         answer = {"active": active}
         if active:
-            answer.update(principal="smoke:" + token, scopes=["smoke/*:" + token], ttl=30)
+            repository = body.get("repository")
+            scopes = (
+                [f"{repository}:{token}"]
+                if repository in ("smoke/introspect", "smoke/mixed")
+                else []
+            )
+            answer.update(principal="smoke:" + token, scopes=scopes, ttl=30)
         data = json.dumps(answer).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

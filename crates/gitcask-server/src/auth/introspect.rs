@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, ensure};
 use futures::StreamExt as _;
 use gitcask_config::IntrospectConfig;
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
@@ -19,6 +19,17 @@ const MAX_ENTRIES: usize = 10_000;
 type Key = [u8; 32];
 type Answer = Result<Principal, AuthError>;
 type Pending = watch::Receiver<Option<SharedAnswer>>;
+
+fn request_key(token: &str, repository: Option<&str>) -> Key {
+    // The length delimits the token and the tag distinguishes an omitted repository.
+    Sha256::new()
+        .chain_update(token.len().to_be_bytes())
+        .chain_update(token.as_bytes())
+        .chain_update([u8::from(repository.is_some())])
+        .chain_update(repository.unwrap_or_default().as_bytes())
+        .finalize()
+        .into()
+}
 
 pub(super) struct IntrospectClient {
     config: IntrospectConfig,
@@ -161,7 +172,7 @@ impl IntrospectClient {
         if let Some(pending) = state.flights.get(&key) {
             return Lookup::Wait(pending.clone());
         }
-        // The in-flight table is bounded too, even under a unique-token flood.
+        // The in-flight table is bounded too, even for many distinct requests.
         if state.flights.len() == MAX_ENTRIES {
             return Lookup::Ready(Err(AuthError::IntrospectionUnavailable));
         }
@@ -174,8 +185,8 @@ impl IntrospectClient {
         })
     }
 
-    pub(super) async fn verify(&self, token: &str) -> Answer {
-        match self.lookup(Sha256::digest(token.as_bytes()).into()) {
+    pub(super) async fn verify(&self, token: &str, repository: Option<&str>) -> Answer {
+        match self.lookup(request_key(token, repository)) {
             Lookup::Ready(answer) => answer,
             Lookup::Wait(mut pending) => pending
                 .wait_for(Option::is_some)
@@ -188,7 +199,7 @@ impl IntrospectClient {
                 ),
             Lookup::Fetch(flight) => {
                 let started = Instant::now();
-                let response = self.fetch(token).await;
+                let response = self.fetch(token, repository).await;
                 metrics::histogram!("gitcask_auth_introspect_seconds")
                     .record(started.elapsed().as_secs_f64());
                 let (answer, ttl) = match response {
@@ -213,13 +224,17 @@ impl IntrospectClient {
         }
     }
 
-    async fn fetch(&self, token: &str) -> Result<(Option<Principal>, Duration), &'static str> {
+    async fn fetch(
+        &self,
+        token: &str,
+        repository: Option<&str>,
+    ) -> Result<(Option<Principal>, Duration), &'static str> {
         let response = self
             .client
             .post(&self.config.url)
             .bearer_auth(&self.secret)
             .timeout(self.config.timeout)
-            .json(&serde_json::json!({ "token": token }))
+            .json(&IntrospectionRequest { token, repository })
             .send()
             .await
             .map_err(|_| "connection or request timeout")?;
@@ -251,6 +266,13 @@ impl IntrospectClient {
 
 fn count(outcome: &'static str) {
     metrics::counter!("gitcask_auth_introspect_total", "outcome" => outcome).increment(1);
+}
+
+#[derive(Serialize)]
+struct IntrospectionRequest<'a> {
+    token: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repository: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -442,6 +464,73 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn flights_and_cache_are_scoped_to_the_requested_repository() {
+        for ttl in [0, 30] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let received = calls.clone();
+            let app = Router::new().route(
+                "/i",
+                axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                    let received = received.clone();
+                    async move {
+                        let scopes = match body["repository"].as_str() {
+                            Some("acme/repo-a") => vec!["acme/repo-a:read"],
+                            Some("acme/repo-b") => vec!["acme/repo-b:write"],
+                            _ => vec![],
+                        };
+                        received.lock().push(body);
+                        Json(json!({"active":true, "principal":"p", "scopes":scopes, "ttl":ttl}))
+                    }
+                }),
+            );
+            let (client, _server) = router_client(app, Duration::from_secs(2)).await;
+            let auth = super::super::Authenticator {
+                backend: super::super::Backend::Introspect {
+                    client,
+                    forward_secret: None,
+                },
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", "Bearer same-token".parse().unwrap());
+            let first = auth.require_read(&headers, "ACME", "Repo-A.GIT");
+            let same_repository = auth.require_read(&headers, "acme", "repo-a");
+            if ttl == 0 {
+                let other_repository = auth.require_write(&headers, "acme", "repo-b");
+                let (first, same_repository, other_repository) =
+                    tokio::join!(first, same_repository, other_repository);
+                first.unwrap();
+                same_repository.unwrap();
+                other_repository.unwrap();
+            } else {
+                first.await.unwrap();
+                same_repository.await.unwrap();
+                auth.require_write(&headers, "acme", "repo-b")
+                    .await
+                    .unwrap();
+            }
+            auth.authenticate(&headers).await.unwrap();
+            assert_eq!(
+                auth.require_read(&headers, "acme", ".git")
+                    .await
+                    .unwrap_err(),
+                AuthError::NotFound
+            );
+            let mut calls = calls.lock();
+            calls.sort_by_key(|body| body["repository"].as_str().unwrap_or_default().to_string());
+            let unscoped = json!({"token":"same-token"});
+            let mut expected = vec![unscoped.clone()];
+            if ttl == 0 {
+                expected.push(unscoped);
+            }
+            expected.extend([
+                json!({"token":"same-token", "repository":"acme/repo-a"}),
+                json!({"token":"same-token", "repository":"acme/repo-b"}),
+            ]);
+            assert_eq!(*calls, expected);
+        }
+    }
+
     #[test]
     fn response_shapes_and_ttl_caps() {
         let cap = Duration::from_secs(30);
@@ -512,7 +601,7 @@ mod tests {
             .await;
             for _ in 0..2 {
                 assert_eq!(
-                    service.client.verify("opaque").await.unwrap_err(),
+                    service.client.verify("opaque", None).await.unwrap_err(),
                     AuthError::IntrospectionUnavailable
                 );
             }
@@ -561,15 +650,21 @@ mod tests {
                 Duration::from_millis(200),
             )
             .await;
-            let first = service.client.verify("opaque").await;
+            let first = service.client.verify("opaque", None).await;
             assert_ne!(
                 first.as_ref().err(),
                 Some(&AuthError::IntrospectionUnavailable)
             );
-            assert_eq!(first.is_ok(), service.client.verify("opaque").await.is_ok());
+            assert_eq!(
+                first.is_ok(),
+                service.client.verify("opaque", None).await.is_ok()
+            );
             assert_eq!(service.calls(), 1);
             tokio::time::sleep(Duration::from_millis(250)).await;
-            assert_eq!(first.is_ok(), service.client.verify("opaque").await.is_ok());
+            assert_eq!(
+                first.is_ok(),
+                service.client.verify("opaque", None).await.is_ok()
+            );
             assert_eq!(service.calls(), 2);
         }
     }
@@ -583,8 +678,8 @@ mod tests {
             Duration::from_secs(30),
         )
         .await;
-        service.client.verify("opaque").await.unwrap();
-        service.client.verify("opaque").await.unwrap();
+        service.client.verify("opaque", None).await.unwrap();
+        service.client.verify("opaque", None).await.unwrap();
         assert_eq!(service.calls(), 2);
         assert!(service.client.state.lock().cache.is_empty());
     }
@@ -608,7 +703,7 @@ mod tests {
             let service = Service::new(status, body, delay, Duration::from_secs(30)).await;
             for _ in 0..2 {
                 assert_eq!(
-                    service.client.verify("opaque").await.unwrap_err(),
+                    service.client.verify("opaque", None).await.unwrap_err(),
                     AuthError::IntrospectionUnavailable
                 );
             }
@@ -628,9 +723,9 @@ mod tests {
             let mut tasks = Vec::new();
             for _ in 0..32 {
                 let client = service.client.clone();
-                tasks.push(tokio::spawn(
-                    async move { client.verify("same-token").await },
-                ));
+                tasks.push(tokio::spawn(async move {
+                    client.verify("same-token", None).await
+                }));
             }
             for task in tasks {
                 assert_eq!(task.await.unwrap().is_ok(), status == StatusCode::OK);
@@ -652,14 +747,14 @@ mod tests {
             Duration::from_secs(30),
         )
         .await;
-        let key = Sha256::digest(b"opaque").into();
+        let key = request_key("opaque", None);
         let Lookup::Fetch(leader) = service.client.lookup(key) else {
             panic!("expected leader");
         };
         let Lookup::Wait(pending) = service.client.lookup(key) else {
             panic!("expected shared flight");
         };
-        let mut follower = Box::pin(service.client.verify("opaque"));
+        let mut follower = Box::pin(service.client.verify("opaque", None));
         assert!(futures::poll!(follower.as_mut()).is_pending());
         let _ = leader.complete(Ok(grant()), Duration::from_millis(10));
         // The cached answer and watch result must carry one identical deadline.
@@ -678,7 +773,7 @@ mod tests {
             AuthError::Unauthorized
         );
         assert_eq!(
-            service.client.verify("opaque").await.unwrap_err(),
+            service.client.verify("opaque", None).await.unwrap_err(),
             AuthError::Unauthorized
         );
         // Resume the old waiter only after a newer revocation has been cached.
@@ -713,7 +808,7 @@ mod tests {
         let (client, _server) = router_client(app, Duration::from_millis(500)).await;
         for _ in 0..2 {
             assert_eq!(
-                client.verify("client-credential").await.unwrap_err(),
+                client.verify("client-credential", None).await.unwrap_err(),
                 AuthError::IntrospectionUnavailable
             );
         }
@@ -745,7 +840,7 @@ mod tests {
         );
         let (client, _server) = router_client(app, Duration::from_millis(100)).await;
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), client.fetch("opaque"))
+            tokio::time::timeout(Duration::from_secs(2), client.fetch("opaque", None))
                 .await
                 .unwrap()
                 .unwrap_err(),
@@ -753,7 +848,7 @@ mod tests {
         );
         for _ in 0..2 {
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(2), client.verify("opaque"))
+                tokio::time::timeout(Duration::from_secs(2), client.verify("opaque", None))
                     .await
                     .unwrap()
                     .unwrap_err(),
@@ -774,14 +869,14 @@ mod tests {
             Duration::from_secs(30),
         )
         .await;
-        let cached = Sha256::digest(b"cached").into();
+        let cached = request_key("cached", None);
         service.client.state.lock().insert(
             cached,
             SharedAnswer::new(Ok(grant()), Duration::from_secs(30)),
         );
         let mut leaders = Vec::new();
         for index in 0..MAX_ENTRIES {
-            let key = Sha256::digest(index.to_string().as_bytes()).into();
+            let key = request_key(&index.to_string(), None);
             let Lookup::Fetch(leader) = service.client.lookup(key) else {
                 panic!("expected available slot");
             };
@@ -790,15 +885,15 @@ mod tests {
         assert_eq!(service.client.state.lock().flights.len(), MAX_ENTRIES);
         let error = service
             .client
-            .verify("distinct-over-capacity")
+            .verify("distinct-over-capacity", None)
             .await
             .unwrap_err();
         let response = crate::error::ApiError::from(error).into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers().get("retry-after").unwrap(), "5");
-        service.client.verify("cached").await.unwrap();
+        service.client.verify("cached", None).await.unwrap();
         let existing = (MAX_ENTRIES - 1).to_string();
-        let mut follower = Box::pin(service.client.verify(&existing));
+        let mut follower = Box::pin(service.client.verify(&existing, None));
         assert!(futures::poll!(follower.as_mut()).is_pending());
         leaders
             .pop()
@@ -821,12 +916,12 @@ mod tests {
             Duration::from_secs(30),
         )
         .await;
-        let key = Sha256::digest(b"opaque").into();
+        let key = request_key("opaque", None);
         let Lookup::Fetch(leader) = service.client.lookup(key) else {
             panic!("expected leader");
         };
         let client = service.client.clone();
-        let follower = tokio::spawn(async move { client.verify("opaque").await });
+        let follower = tokio::spawn(async move { client.verify("opaque", None).await });
         tokio::task::yield_now().await;
         drop(leader);
         assert_eq!(
@@ -834,7 +929,7 @@ mod tests {
             AuthError::IntrospectionUnavailable
         );
         assert!(service.client.state.lock().flights.is_empty());
-        service.client.verify("opaque").await.unwrap();
+        service.client.verify("opaque", None).await.unwrap();
         assert_eq!(service.calls(), 1);
     }
 
@@ -848,15 +943,15 @@ mod tests {
         )
         .await;
         let client = service.client.clone();
-        let leader = tokio::spawn(async move { client.verify("opaque").await });
+        let leader = tokio::spawn(async move { client.verify("opaque", None).await });
         tokio::time::timeout(Duration::from_secs(2), service.fake.started.notified())
             .await
             .unwrap();
-        let mut cancelled = Box::pin(service.client.verify("opaque"));
+        let mut cancelled = Box::pin(service.client.verify("opaque", None));
         assert!(futures::poll!(cancelled.as_mut()).is_pending());
         drop(cancelled);
         assert_eq!(service.client.state.lock().flights.len(), 1);
-        let mut waiting = Box::pin(service.client.verify("opaque"));
+        let mut waiting = Box::pin(service.client.verify("opaque", None));
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         leader.abort();
         assert!(
@@ -876,7 +971,7 @@ mod tests {
         assert!(service.client.state.lock().flights.is_empty());
         assert!(service.client.state.lock().cache.is_empty());
         assert_eq!(service.calls(), 1);
-        let Lookup::Fetch(next) = service.client.lookup(Sha256::digest(b"opaque").into()) else {
+        let Lookup::Fetch(next) = service.client.lookup(request_key("opaque", None)) else {
             panic!("expected released slot");
         };
         drop(next);
@@ -895,7 +990,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel();
         let client = service.client.clone();
         let leader = tokio::spawn(async move {
-            let Lookup::Fetch(_flight) = client.lookup(Sha256::digest(b"opaque").into()) else {
+            let Lookup::Fetch(_flight) = client.lookup(request_key("opaque", None)) else {
                 panic!("expected leader");
             };
             started.send(()).unwrap();
@@ -906,7 +1001,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let mut follower = Box::pin(service.client.verify("opaque"));
+        let mut follower = Box::pin(service.client.verify("opaque", None));
         assert!(futures::poll!(follower.as_mut()).is_pending());
         release.send(()).unwrap();
         assert!(
@@ -924,7 +1019,7 @@ mod tests {
             AuthError::IntrospectionUnavailable
         );
         assert!(service.client.state.lock().flights.is_empty());
-        service.client.verify("opaque").await.unwrap();
+        service.client.verify("opaque", None).await.unwrap();
         assert_eq!(service.calls(), 1);
     }
 
@@ -932,7 +1027,7 @@ mod tests {
     fn cache_is_strictly_bounded_and_keyed_by_digests() {
         let mut state = State::default();
         for index in 0..=MAX_ENTRIES {
-            let key = Sha256::digest(index.to_string().as_bytes()).into();
+            let key = request_key(&index.to_string(), None);
             state.insert(
                 key,
                 SharedAnswer::new(Err(AuthError::Unauthorized), Duration::from_secs(30)),
@@ -940,9 +1035,9 @@ mod tests {
         }
         assert_eq!(state.cache.len(), MAX_ENTRIES);
         assert_eq!(state.order.len(), MAX_ENTRIES);
-        let oldest: Key = Sha256::digest(b"0").into();
+        let oldest: Key = request_key("0", None);
         assert!(!state.cache.contains_key(&oldest));
-        let latest: Key = Sha256::digest(MAX_ENTRIES.to_string().as_bytes()).into();
+        let latest: Key = request_key(&MAX_ENTRIES.to_string(), None);
         for _ in 0..10 {
             state.insert(
                 latest,

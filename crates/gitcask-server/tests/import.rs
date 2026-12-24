@@ -609,6 +609,73 @@ async fn limits_sse_and_target_only_receipt_authorization() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn internal_import_checks_each_repository_with_introspection() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let issuer = format!("http://{}", listener.local_addr()?);
+    let introspector = axum::Router::new().route(
+        "/",
+        axum::routing::post(|axum::Json(request): axum::Json<Value>| async move {
+            let scopes = match (request["token"].as_str(), request["repository"].as_str()) {
+                (Some("both" | "target-only"), Some("fixture/target")) => {
+                    vec!["fixture/target:write"]
+                }
+                (Some("both" | "source-only"), Some("fixture/source")) => {
+                    vec!["fixture/source:read"]
+                }
+                (Some("receipt"), Some("fixture/target")) => vec!["fixture/target:read"],
+                _ => vec![],
+            };
+            axum::Json(json!({"active":true, "principal":"importer", "scopes":scopes, "ttl":0}))
+        }),
+    );
+    let issuer_task = tokio::spawn(async move { axum::serve(listener, introspector).await });
+    let server = Server::start().await?;
+    let _work = seed(&server, "sha1", false, false).await?;
+    create(&server, "target", "sha1").await?;
+    let secure = server
+        .start_sibling_with(|cfg| {
+            cfg.server.auth_mode = gitcask_config::AuthMode::Introspect;
+            cfg.auth.introspect.url = issuer;
+            cfg.auth.introspect.secret_env = "CARGO_PKG_NAME".into();
+        })
+        .await?;
+    let client = reqwest::Client::new();
+    let url = format!("{}/fixture/target/api/import", secure.base_url);
+    let resolve = |token| {
+        client
+            .post(format!("{url}/resolve"))
+            .bearer_auth(token)
+            .json(&json!({"source":"fixture/source"}))
+    };
+    for token in ["source-only", "target-only"] {
+        assert_eq!(resolve(token).send().await?.status(), 404);
+    }
+    let response = resolve("both").send().await?;
+    assert_eq!(response.status(), 200);
+    let snapshot = response.json::<Value>().await?;
+    let request = json!({"operation_key":"repository-scoped", "snapshot":snapshot});
+    let import = |token| client.post(&url).bearer_auth(token).json(&request);
+    for token in ["source-only", "target-only"] {
+        assert_eq!(import(token).send().await?.status(), 404);
+    }
+    let response = import("both").send().await?;
+    assert_eq!(response.status(), 201);
+    let result = response.json::<Value>().await?;
+    let receipt = |token| {
+        client
+            .get(format!("{url}/receipt"))
+            .bearer_auth(token)
+            .query(&json!({
+                "operation_key":"repository-scoped", "request_hash":result["request_hash"],
+            }))
+    };
+    assert_eq!(receipt("receipt").send().await?.status(), 200);
+    assert_eq!(receipt("source-only").send().await?.status(), 404);
+    issuer_task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn normal_writer_consumes_pristine_during_import_cas_retry() -> Result<()> {
     use gitcask_store::fault::{FaultPlan, FaultStore};
     use std::{

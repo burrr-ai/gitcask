@@ -24,6 +24,22 @@ publishing details.
 
 gitcask is pre-1.0. Security fixes are made on `main`; old snapshots and unreleased branches are not maintained.
 
+## Repository-scoped introspection
+
+For opaque tokens, gitcask sends `{"token":"…","repository":"<owner>/<repo>"}` to the issuer. The repository
+is lowercased and its trailing `.git` is removed. The issuer returns the matching scope for that repository.
+For a valid token with insufficient access, an absent repository, or a repository that is not ready, it
+returns `active:true`, the opaque `principal` and `scopes:[]`. The repository permission check then returns 404.
+An inactive token returns 401. Non-200 responses and malformed or oversized responses are service failures
+and return 503 with `Retry-After: 5`. The response limit is 64 KiB.
+
+Authentication-only routes such as `/api/v1`, `/_events/notify`, `/metrics` and protected documentation
+send only `token`. A valid token can return `active:true` with its `principal` and `scopes:[]` on these
+routes. A repository name rejected by auth normalization likewise sends only `token` and returns 404
+after successful authentication. The token and optional repository jointly identify a cached answer or
+an in-flight lookup. Initialize and internal import check each repository using the request credentials.
+See the [rollout order](docs/OPERATIONS.md#repository-scoped-introspection-rollout) before upgrading.
+
 ## Mixed direct and trusted-proxy authentication
 
 `server.auth_mode = "introspect_forwarded"` explicitly enables issuer introspection and trusted
@@ -36,7 +52,7 @@ For every protected request, selection happens before permissions are checked:
 
 | `X-Gitcask-Forward-Secret` | Authentication and precedence |
 |---|---|
-| Absent | Introspect the Basic password or Bearer token using the existing bounded client/cache. Ignore all forwarded identity/write/admin headers. |
+| Absent | Introspect the Basic password or Bearer token with repository context for permission checks. Ignore all forwarded identity/write/admin headers. |
 | Present but empty, malformed, repeated, or wrong | Return 401; never retry with `Authorization`, even if it contains a valid token. |
 | Present once and valid | Compare in constant time, then require a non-empty `X-Gitcask-Principal`. Use only forwarded identity/grants; ignore `Authorization`, even if valid, invalid or more privileged. A missing/empty principal returns 401. |
 

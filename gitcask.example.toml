@@ -68,9 +68,10 @@ secret_env = ""                  # required: name of a set, non-empty env var; n
 cache_ttl = "30s"                 # positive answer cap, <= 10m; 0s disables positive caching
 negative_cache_ttl = "3s"         # inactive/invalid token answers; 0s disables negative caching
 timeout = "2s"                   # entire upstream request, including body; > 0s and <= 10s
-# Git Basic passwords and API Bearer tokens are sent verbatim as JSON {"token":"…"}.
+# Repository checks send {"token":"…","repository":"<owner>/<repo>"} with the lowercased repo and no .git suffix.
+# Authentication-only requests send {"token":"…"}. The token is the Git Basic password or API Bearer token.
 # The request uses Authorization: Bearer <secret from secret_env>, read once at startup.
-# A 200 JSON answer is {"active":true,"principal":"user:42","scopes":["acme/*:read"],"ttl":30}.
+# A 200 JSON answer is {"active":true,"principal":"user:42","scopes":["acme/web:read"],"ttl":30}.
 # principal is opaque and non-empty; scopes use the JWT grammar above (an empty array grants nothing).
 # active:false ignores other field values and yields 401, as do invalid principal/scopes/ttl answers.
 # An omitted ttl uses cache_ttl; a present ttl must be an unsigned integer (null is invalid).
@@ -81,8 +82,8 @@ timeout = "2s"                   # entire upstream request, including body; > 0s
 # or cache_ttl when ttl is absent; that is also the maximum revocation delay on an instance.
 # Use 0s when every request must see platform revocation immediately. Cache hits keep working
 # through an issuer outage only until expiry; expired grants never authorize on service failure.
-# Each instance holds at most 10,000 FIFO answers keyed by SHA-256, never raw tokens. Concurrent
-# misses for one token share a request; 10,000 distinct in-flight lookups is the admission cap (503).
+# Each instance holds at most 10,000 FIFO answers keyed by a SHA-256 digest of the token and optional
+# repository. Concurrent misses for the same key share a request. The in-flight cap is 10,000 (503).
 # Shared answers carry the cache's absolute expiry: a follower resuming after it gets 503, never
 # an expired grant. Zero-TTL answers only coalesce the current flight and never enter the cache.
 # These caches are disposable warmth, not a credential store. The wire contract is gitcask's

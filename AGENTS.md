@@ -69,11 +69,13 @@ decisions numbered in §4 here); this file keeps the rules.
   JWT mode accepts EdDSA tokens from a Git Basic password or API Bearer header, verifies `[auth.jwt]` public-key
   PEM or cached JWKS plus issuer/audience/times, and applies `<owner>/<repo>:read|write|admin` scopes.
   Introspect mode sends the same Basic password or Bearer credential to `[auth.introspect].url` as JSON
-  `{"token":"…"}`, with a service bearer secret read from `secret_env` at startup. The issuer returns
+  `{"token":"…","repository":"<owner>/<repo>"}` for a repository check (D56) or `{"token":"…"}` for
+  authentication alone. A service bearer secret is read from `secret_env` at startup. The issuer returns
   `active`, opaque `principal`, repository `scopes`, and optional `ttl` seconds; it owns tokens and revocation.
-  Both modes share permission checks. Introspection answers are bounded, SHA-256-keyed process caches;
-  service failures return 503 + `Retry-After: 5`, never 401 or stale grants after expiry. Scope
-  misses are 404; missing/invalid credentials are 401 with `WWW-Authenticate: Basic realm="gitcask"`. Client
+  Both modes share permission checks. Introspection caches are bounded and keyed by a digest of the token
+  and optional normalized repository. Service failures return 503 + `Retry-After: 5`, never 401 or stale
+  grants after expiry. Scope misses are 404; missing/invalid credentials are 401 with
+  `WWW-Authenticate: Basic realm="gitcask"`. Client
   `X-Gitcask-Principal`/`-Write`/`-Admin` headers are ignored. In forwarded mode the authenticating proxy supplies
   `X-Gitcask-Principal`; `X-Gitcask-Write: 1` and `X-Gitcask-Admin: 1` grant those permissions. If
   `GITCASK_FORWARD_SECRET` is set, `X-Gitcask-Forward-Secret` must match it. `Authorization` is ignored.
@@ -311,13 +313,14 @@ decision in §4 — or the PR is; never "fix later".
   `forwarded` remains only for deployments that already have a trusted IdP proxy. gitcask stores no users,
   sessions, revocations, or token-use history. An edge terminates TLS and may offload bytes, but is not required
   for authentication.
-- **D47** **Opaque tokens are verified by issuer introspection** (2026-09-20; extends D46).
+- **D47** **Opaque tokens are verified by issuer introspection** (2026-09-20; extends D46; extended by D56).
   `server.auth_mode = "introspect"` uses the RFC 7662 active-token model with gitcask's explicit JSON
-  contract: POST `{"token":"…"}` to an HTTPS (or loopback HTTP) URL, authorized with a service Bearer secret
-  named by `auth.introspect.secret_env`. A 200 answer carries `active`, non-empty `principal`, the same
+  contract: POST to an HTTPS (or loopback HTTP) URL with a service Bearer secret named by
+  `auth.introspect.secret_env`. The original `{"token":"…"}` request gained repository context in D56.
+  A 200 answer carries `active`, non-empty `principal`, the same
   repository `scopes` as JWT, and optional `ttl` seconds. JWT and introspection share Basic/Bearer extraction
   and the handlers' permission path; no identity or token-issuance service enters gitcask.
-  A strictly bounded 10,000-entry FIFO cache uses SHA-256 token digests, never credentials; positive answers
+  A strictly bounded 10,000-entry FIFO cache uses SHA-256 digests (repository-aware under D56); positive answers
   live `min(ttl, cache_ttl)` (default 30 s, maximum 10 min), inactive/invalid token answers use
   `negative_cache_ttl` (default 3 s). Concurrent misses share one call, including failure; the in-flight table
   is also capped at 10,000 and cancellation releases waiters. Shared answers carry the cache's absolute
@@ -363,9 +366,9 @@ Decision identifiers are stable; gaps in the numbering are intentional.
   closure into the destination's normal packs. The existing WAL publisher checks pristine
   manifest state across the batch and every CAS retry; its same manifest CAS records one bounded
   initialization receipt. Exact authorized retries return that original result without changing
-  later writes or opening the source. Source read and destination write use the same resolved
-  principal. No source history, durable alternates, shared snapshot, external fetch, checkout or
-  second commit point is introduced. Same-format SHA-1 and SHA-256 are supported; mismatches and
+  later writes or opening the source. Source read and destination write originally used one resolved
+  principal. D56 specifies separate introspection checks. No source history, durable alternates, shared
+  snapshot, external fetch, checkout or second commit point is introduced. Same-format SHA-1 and SHA-256 are supported; mismatches and
   LFS pointer trees are rejected. Gitlinks remain external references. The complete contract and
   all-writers upgrade requirement are in [docs/INITIALIZE.md](docs/INITIALIZE.md).
 
@@ -431,6 +434,19 @@ Decision identifiers are stable; gaps in the numbering are intentional.
   configuration. On Git failure, a credential-free discovery probe to the pinned source can explain the
   stable reason code. Git stderr is operator-only and does not determine classification. Bucket request
   counts are unchanged. See [docs/IMPORT.md](docs/IMPORT.md).
+
+- **D56** **Introspect opaque tokens for one repository at a time** (2026-12-24; extends D47).
+  Repository checks POST `{"token":"…","repository":"<owner>/<repo>"}`. The repository is lowercased
+  with its trailing `.git` removed. Authentication-only routes and permission checks whose name fails
+  auth normalization send only `token`. An invalid token still returns 401. For a valid token, a
+  repository scope miss or an invalid repository name returns 404. The issuer returns a scope for the
+  requested repository when authorized and `scopes:[]` for missing grants, missing or unready repositories,
+  or token-only authentication. The response format, hierarchy, 64 KiB cap and service-error behavior
+  from D47 still apply. Cache entries and in-flight requests share a SHA-256 key of the length-delimited
+  token and optional normalized repository. This isolates repository answers even at zero TTL.
+  Initialize and internal import resolve/import check source read and target write separately using
+  the request credentials. Import receipt reconciliation checks only target read. No bucket requests are
+  added. See [the rollout order](docs/OPERATIONS.md#repository-scoped-introspection-rollout).
 
 ---
 

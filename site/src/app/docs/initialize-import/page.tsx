@@ -148,7 +148,7 @@ export default function InitializeImportPage() {
             {
               term: 'Permissions',
               children:
-                'Every attempt, replays included, needs destination write and source read. The receipt GET needs only target read.',
+                'Resolve and import, including replays, require destination write. Internal sources also require source read. The receipt GET needs only target read.',
             },
             {
               term: 'Pristine',
@@ -235,7 +235,7 @@ export default function InitializeImportPage() {
             rows={[
               ['400', 'Invalid snapshot/hash/format/source URL or unsafe DNS result'],
               ['401 / 403 / 404', 'Existing auth/permission/missing-repository contract'],
-              ['409', 'Nonpristine, operation conflict, or pinned source unavailable'],
+              ['409', 'Nonpristine, operation conflict, or a proven missing pinned object'],
               ['413', 'JSON, refs, transfer, output pack or object bound exceeded'],
               ['422', 'Empty, unborn or shallow source, LFS pointer history, or an inaccessible, redirected or non-smart-HTTP source'],
               ['503', 'Resolve busy, deadline, source transport or Git acquisition failure, store/auth failure or drain'],

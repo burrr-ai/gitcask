@@ -118,7 +118,10 @@ pub(crate) async fn initialize(
         }
     })?;
     let (destination, principal) = open_write(&state, &headers, &owner, &repo).await?;
-    principal.require_read(&request.source.owner, &request.source.repo)?;
+    state
+        .auth
+        .require_read(&headers, &request.source.owner, &request.source.repo)
+        .await?;
     let source_id = gitcask_git::RepoId::new(&request.source.owner, &request.source.repo)
         .map_err(|_| ApiError::BadRequest("invalid source repository".into()))?;
     let ref_name = qualify_ref("heads", &request.branch)?;

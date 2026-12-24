@@ -31,6 +31,20 @@ curl -s "$BASE/owner/repo/api/tasks"
 With `telemetry.log_format = "json"`, every span-close line carries `span.name`, `elapsed_ms`, `outcome`,
 `repo` and `request_id`. The span names used in the procedures below are the real names in the code.
 
+### Repository-scoped introspection rollout
+
+1. Deploy Comwit Cloud support for the optional `repository` field first. Older gitcask instances still
+   send token-only requests for repository checks during this step.
+2. Deploy gitcask with [repository-scoped introspection](../SECURITY.md#repository-scoped-introspection).
+3. After all gitcask instances are upgraded, remove Cloud's full-scope lookup for token-only requests.
+   Cloud can answer valid token-only requests with the principal and `scopes:[]`.
+
+The current Cloud version rejects the unfamiliar `repository` field with HTTP 400. If gitcask is deployed
+first, direct-token pushes, fetches and clones return 503 with `Retry-After: 5`. Roll back gitcask before
+rolling back Cloud's field support. After step 3, restore the Cloud full-scope lookup before rolling
+gitcask back, so the old server can authorize repository operations again. Other issuers that reject
+unknown JSON fields must accept `repository` before this gitcask upgrade.
+
 ## 2. Key metrics and alerts
 
 The thresholds below are starting points. Tune the durations to your traffic baseline and SLOs, but keep the
