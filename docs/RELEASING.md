@@ -14,7 +14,7 @@ Set the non-secret repository variables `GITCASK_RELEASE_ROLE_ARN` (GitHub OIDC 
 
 1. Change `[workspace.package].version` in `Cargo.toml` to the next unused patch version and run
    `cargo update --workspace` with the pinned toolchain to update the workspace entries in `Cargo.lock`.
-   Update the image version shown in both READMEs.
+   Update the image version shown in both READMEs and in `site/src/app/docs/operations/page.tsx`.
 2. Merge the release preparation PR after CI passes. Wait for the protected-`main` **Release** push run
    to succeed and upload its ECR evidence for the exact merge commit.
 3. Create a lightweight `v0.0.N` tag directly on that qualified `main` commit and push it, for example:
