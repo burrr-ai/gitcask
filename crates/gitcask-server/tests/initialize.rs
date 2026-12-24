@@ -705,10 +705,13 @@ async fn combined_auth() -> Result<()> {
     let introspector = axum::Router::new().route(
         "/",
         axum::routing::post(|axum::Json(request): axum::Json<Value>| async move {
-            let scopes = match request.get("token").and_then(Value::as_str) {
-                Some("both") => vec!["seed/source:read", "seed/destination:write"],
-                Some("target-only") => vec!["seed/destination:write"],
-                Some("source-only") => vec!["seed/source:read"],
+            let token = request.get("token").and_then(Value::as_str);
+            let repository = request.get("repository").and_then(Value::as_str);
+            let scopes = match (token, repository) {
+                (Some("both" | "target-only"), Some("seed/destination")) => {
+                    vec!["seed/destination:write"]
+                }
+                (Some("both" | "source-only"), Some("seed/source")) => vec!["seed/source:read"],
                 _ => Vec::new(),
             };
             axum::Json(json!({"active":true, "principal":"introspected", "scopes":scopes, "ttl":0}))

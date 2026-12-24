@@ -70,8 +70,9 @@ silently discard newly added receipt fields.
 
 ## Reconcile and authorize
 
-Every resolve/bulk attempt uses the existing resolved principal: target write and
-internal source read permissions, including replay. Scopes missing return 404;
+Every resolve or import attempt checks target write and internal source read permissions
+using the request credentials, including on replay. Introspection checks each repository
+separately. Missing scopes return 404;
 trusted forwarding preserves its listener-wide grants and existing 403 write
 denial. Forwarded read requires only a verified nonempty principal, and write uses
 `X-Gitcask-Write: 1`; there is no `X-Gitcask-Read` header. A forwarding platform

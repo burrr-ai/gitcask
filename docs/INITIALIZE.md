@@ -49,7 +49,8 @@ The sequence can exceed 1 if a failed publisher left an orphan log slot.
 
 Each attempt, including a replay, requires destination write permission **and**
 source read permission under the existing authentication modes. Both permissions
-are checked before looking up the source. Missing repository scopes return 404;
+are checked with the request credentials before looking up the source. Introspection
+checks each repository separately. Missing repository scopes return 404;
 forwarded principals retain their existing 403 write-denial semantics. A committed
 replay does not look up or rematerialize the source, so deleting it is compatible
 with retry as long as the caller still has the required scope.

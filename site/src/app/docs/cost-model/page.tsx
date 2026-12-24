@@ -123,7 +123,7 @@ export default function CostModelPage() {
                 Existing requests per repository; up to <code>maintenance.workers</code> repositories overlap
               </>,
             ],
-            ['Authentication (introspect mode)', '0 on a cache hit; 1 HTTP request to the introspection URL per miss', '0 store requests'],
+            ['Authentication (introspect mode)', '0 on a cache hit and 1 issuer request per miss for a token and optional repository', '0 store requests'],
           ]}
         />
       </Section>

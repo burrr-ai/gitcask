@@ -168,25 +168,16 @@ fn glob_matches(pattern: &str, value: &str) -> bool {
 }
 
 impl Principal {
-    /// Check source read access with the same resolved identity used for a
-    /// destination write, including zero-TTL introspection answers.
-    pub(crate) fn require_read(&self, owner: &str, repo: &str) -> Result<(), AuthError> {
-        self.clone()
-            .require_permission(owner, repo, Permission::Read)
-            .map(|_| ())
-    }
-
     fn require_permission(
         mut self,
-        owner: &str,
-        repo: &str,
+        repository: Option<&Repository>,
         required: Permission,
     ) -> Result<Self, AuthError> {
         // Token principals carry scopes; forwarded grants are independent flags.
         if self.scopes.is_some() {
-            let repository = Repository::new(owner, repo).ok_or(AuthError::NotFound)?;
+            let repository = repository.ok_or(AuthError::NotFound)?;
             let granted = self
-                .permission_for(&repository)
+                .permission_for(repository)
                 .filter(|permission| permission.allows(required))
                 .ok_or(AuthError::NotFound)?;
             self.write = granted.allows(Permission::Write);
@@ -260,6 +251,14 @@ impl Authenticator {
     /// Verify a principal without applying a repository permission. Used only
     /// by non-repository routes and middleware.
     pub async fn authenticate(&self, headers: &HeaderMap) -> Result<Principal, AuthError> {
+        self.authenticate_for_repository(headers, None).await
+    }
+
+    async fn authenticate_for_repository(
+        &self,
+        headers: &HeaderMap,
+        repository: Option<&Repository>,
+    ) -> Result<Principal, AuthError> {
         let principal = match &self.backend {
             Backend::None => Principal {
                 name: "anon".to_string(),
@@ -291,7 +290,8 @@ impl Authenticator {
                     forwarded(headers, Some(secret))?
                 } else {
                     let credential = client_credential(headers).ok_or(AuthError::Unauthorized)?;
-                    client.verify(&credential).await?
+                    let repository = repository.map(|repo| format!("{}/{}", repo.owner, repo.name));
+                    client.verify(&credential, repository.as_deref()).await?
                 }
             }
         };
@@ -306,9 +306,10 @@ impl Authenticator {
         repo: &str,
         required: Permission,
     ) -> Result<Principal, AuthError> {
-        self.authenticate(headers)
+        let repository = Repository::new(owner, repo);
+        self.authenticate_for_repository(headers, repository.as_ref())
             .await?
-            .require_permission(owner, repo, required)
+            .require_permission(repository.as_ref(), required)
     }
 
     /// Require `write` for git push, LFS upload, repository creation, and write APIs.

@@ -239,10 +239,13 @@ pub(crate) async fn resolve(
     if gitcask_wal::tasks::shutting_down() {
         return Err(ApiError::ImportUnavailable("server draining".into()));
     }
-    let (destination, principal) = open_write(&state, &headers, &owner, &repo).await?;
+    let (destination, _) = open_write(&state, &headers, &owner, &repo).await?;
     let id = source_id(&request.source)?;
     if let Some(id) = &id {
-        principal.require_read(id.owner(), id.name())?;
+        state
+            .auth
+            .require_read(&headers, id.owner(), id.name())
+            .await?;
     }
     let progress = destination.subscribe_progress();
     let threads = state.cfg.cache.bulk_threads;
@@ -453,7 +456,10 @@ pub(crate) async fn import(
     validate_snapshot(&request.snapshot, state.cfg.import.max_refs)?;
     let id = source_id(&request.snapshot.source)?;
     if let Some(id) = &id {
-        principal.require_read(id.owner(), id.name())?;
+        state
+            .auth
+            .require_read(&headers, id.owner(), id.name())
+            .await?;
     }
     let hash = request_hash(&owner, &repo, &request);
     handle.revalidate_refs().await?;
@@ -503,8 +509,7 @@ pub(crate) async fn receipt(
     Path((owner, repo)): Path<(String, String)>,
     Query(query): Query<ReceiptQuery>,
 ) -> Result<Response, ApiError> {
-    let principal = state.auth.authenticate(&headers).await?;
-    principal.require_read(&owner, &repo)?;
+    state.auth.require_read(&headers, &owner, &repo).await?;
     operation_key(&query.operation_key)?;
     let id = RepoId::new(&owner, &repo)?;
     let handle = state.registry.open(&id).await?;

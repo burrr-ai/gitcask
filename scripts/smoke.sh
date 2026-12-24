@@ -241,6 +241,8 @@ INT_REPO=$BASE/smoke/introspect.git
 challenge=$(curl -s -D - -o /dev/null "$INT_REPO/info/refs?service=git-upload-pack" | tr -d '\r')
 echo "$challenge" | grep -q '401 Unauthorized' && echo "$challenge" | grep -qi 'www-authenticate: Basic realm="gitcask"' && ok "introspect no token -> 401 with Basic challenge" || bad "introspect 401 challenge"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer write' -X PUT "$INT_REPO"); [ "$code" = 201 ] && ok "introspect write creates repo" || bad "introspect create -> $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer write' -X PUT "$BASE/smoke/out-of-scope.git"); [ "$code" = 404 ] && ok "introspect scopes apply only to the requested repo" || bad "introspect out-of-scope create -> $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer write' "$BASE/api/v1"); [ "$code" = 200 ] && ok "introspect discovery needs only an active token" || bad "introspect discovery -> $code"
 INT_WRITE=http://ignored:write@127.0.0.1:$PORT/smoke/introspect.git
 INT_READ=http://ignored:read@127.0.0.1:$PORT/smoke/introspect.git
 (cd "$W/src" && git push -q "$INT_WRITE" HEAD:main) && ok "introspect Basic write push" || bad "introspect Basic write push"
