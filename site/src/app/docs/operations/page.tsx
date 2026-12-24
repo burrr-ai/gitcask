@@ -19,11 +19,11 @@ const SECTIONS = [
   { id: 'recovery', title: 'Deploys and recovery' },
 ]
 
-const DOCKER_RUN = `docker pull ghcr.io/burrr-ai/gitcask:0.0.7
+const DOCKER_RUN = `docker pull ghcr.io/burrr-ai/gitcask:0.0.8
 docker run --rm -p 8080:8080 \\
   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \\
   -v "$PWD/gitcask.toml:/etc/gitcask/gitcask.toml:ro" \\
-  ghcr.io/burrr-ai/gitcask:0.0.7`
+  ghcr.io/burrr-ai/gitcask:0.0.8`
 
 const STORE_TOML = `[store]
 bucket = "your-bucket"
