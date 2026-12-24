@@ -110,24 +110,32 @@ even when source payload exists. Detection is conservative and includes pointer-
 symlink blobs; ordinary symlinks are preserved. No successful target is advertised
 as having imported absent LFS payloads.
 
-External URLs must be credential-free HTTPS on port 443, without query/fragment.
-DNS results are resolved once per acquisition, all addresses must be public, and
-the HTTPS client pins exactly those addresses while retaining TLS hostname/cert
-validation. Loopback, private, link-local, CGNAT, metadata, documentation,
-multicast/reserved IPv4, the Azure platform virtual IP (`168.63.129.16`), IPv4-mapped IPv6 and IPv6 transition/special ranges are
-rejected. No environment proxy is used. All redirects are refused, including
-same-origin redirects: callers must provide the canonical smart-HTTP Git URL.
-Dumb HTTP fallback is unsupported. Git sees only a scoped loopback relay exposing
-GET info/refs and POST upload-pack; arbitrary paths, receive-pack and headers are
-not forwarded. Authorization and cookies cannot reach the source.
+External URLs must be credential-free HTTPS on port 443, without query or
+fragment. Gitcask resolves DNS once per acquisition and requires every address
+to be public. Loopback, private, link-local, CGNAT, metadata, documentation,
+multicast/reserved IPv4, the Azure platform virtual IP (`168.63.129.16`),
+IPv4-mapped IPv6 and IPv6 transition/special ranges are rejected.
 
-Git runs with a cleared environment, no system/global config, credential helpers,
-replace objects, auto-maintenance, hooks or non-HTTP protocols. Only isolated
-scratch/staging is written; destination never gains durable alternates. Packs
-stream to files/index-pack; no complete pack is buffered in memory.
+Git sends HTTPS through a per-acquisition loopback CONNECT tunnel. The tunnel
+accepts the source host and port only, dials only the pinned addresses and
+counts TLS bytes in both directions across all its connections. Git verifies
+the source certificate and hostname and handles the HTTP exchange, including
+compressed negotiation requests. The tunnel cannot enforce URL paths or
+inspect HTTP methods or headers inside TLS. Git runs only `ls-remote` and
+`fetch` against the supplied URL and refuses redirects, including same-origin
+redirects. Use the canonical smart-HTTP Git URL. Smart HTTP is the supported
+source protocol.
 
-`[import]` defaults: 1024 refs, 1,000,000 acquired objects, 1 GiB aggregate external
-response bytes and output pack (also bounded by `server.max_push_bytes`), 15-minute
+Git runs with a cleared environment, an inert home directory, and system and
+global config, credential helpers, hooks, replace objects, auto-maintenance and
+other network protocols disabled. Platform credentials and cookies are never
+passed to Git. A failure may trigger one credential-free discovery probe using
+the same pinned addresses, TLS verification and redirect policy. Only isolated
+scratch/staging is written. Packs stream to files and index-pack.
+
+`[import]` defaults are 1024 refs, 1,000,000 acquired objects, 1 GiB each for the
+aggregate external tunnel bytes and the output pack (both also bounded by
+`server.max_push_bytes`), a 15-minute
 acquisition timeout, 30-second resolve timeout. Resolve advertisements are capped
 at 4 MiB transferred and 1 MiB parsed Git output. JSON snapshot/body is capped at
 1 MiB; resolve input at 4 KiB. Names are capped at 1024 bytes. The object limit is
@@ -141,16 +149,34 @@ when setting its long HTTP deadline, and reconcile uncertain results by receipt.
 |---|---|
 | 400 | Invalid snapshot/hash/format/source URL or unsafe DNS result |
 | 401 / 403 / 404 | Existing auth/permission/missing-repository contract |
-| 409 | Nonpristine, operation conflict, or pinned source unavailable |
+| 409 | Nonpristine, operation conflict, or a proven missing pinned object |
 | 413 | JSON, refs, transfer, output pack or object bound exceeded |
-| 422 | Empty/unborn source, LFS pointer history, or source requiring auth/redirect/dumb HTTP |
-| 503 | Resolve busy, deadline, source DNS/transport, store/auth failure or drain; retry fixed request |
+| 422 | Empty, unborn or shallow source, LFS pointer history, or an inaccessible, redirected or non-smart-HTTP source |
+| 503 | Resolve busy, deadline, source DNS/transport or Git acquisition failure, store/auth failure or drain |
 
-Non-503 errors use the existing plain-text envelope; 503 uses retryable JSON with
-Retry-After (import failures identify `import_unavailable`). Unknown Git acquisition/audit or source transport errors return retryable503;
-Cloud retries the persisted snapshot and never repins it. External servers
-refusing a no-longer-advertised OID may also return this conservative retryable
-class when the transport cannot prove the precise source absence.
+Acquisition failures with a stable reason use JSON, for example
+`{"error":"source_fetch_failed","retryable":true,"message":"source is reachable but Git acquisition failed; retry the fixed snapshot"}`.
+Every 503 carries `Retry-After`. Import timeouts and other transient engine
+failures use `import_unavailable`. Shared request, authorization and store errors
+use the standard API format. With SSE, the terminal `error` packet contains
+the status and a message starting with the stable reason code when available.
+
+| Reason code | Status | Meaning |
+|---|---|---|
+| `source_not_accessible` | 422 | Discovery returned 401, 403, 404 or 410 |
+| `source_redirected` | 422 | Discovery returned a redirect. Supply the canonical URL |
+| `source_not_smart_http` | 422 | Discovery did not advertise Git smart HTTP |
+| `source_unavailable` | 503 | DNS, TCP or TLS failure, or discovery returned 408, 429 or 5xx |
+| `source_fetch_failed` | 503 | Git failed but discovery returned a smart-HTTP advertisement, including when upload-pack returned 400 |
+| `source_snapshot_unavailable` | 409 | A local check proved a pinned object missing |
+| `source_empty` | 422 | Empty or unborn source |
+| `source_shallow` | 422 | Acquired source lacks complete history |
+| `source_lfs_unsupported` | 422 | Acquired history contains a recognized Git LFS pointer |
+| `import_too_large` | 413 | Ref, tunnel, Git output, pack or object bound exceeded |
+
+Retry 503s with the persisted snapshot. An external server may refuse an OID
+after its ref moved. If Gitcask cannot prove the object is missing, acquisition
+remains retryable. Git stderr is reserved for [operator diagnostics](OPERATIONS.md#an-external-import-fails).
 
 ## Exact canonical hashes
 
@@ -174,11 +200,13 @@ and [reqwest client DNS/redirect/proxy settings](https://docs.rs/reqwest/latest/
 
 ## Reproducible validation
 
-`RUSTUP_TOOLCHAIN=1.97.1 timeout 300 cargo test -p gitcask-server --test import`
-runs synthetic HTTP/Git preservation, cross-instance replay/race, crash/fault,
-authentication, bounds and store budgets. `cargo test -p gitcask-server --lib
-tls_tests` exercises real TLS with a synthetic CA, Git acquisition and redirect/
-credential stripping through an injected test-only client; production has no
-loopback or TLS bypass. `cargo test -p gitcask-server --test sim` exercises the
-shared WAL crash/partition/replay protocol. `scripts/import-smoke.sh BASE` is the
-standalone synthetic HTTP contract smoke, usable after shell/process restarts.
+`cargo test -p gitcask-server --test import` covers preservation, cross-instance
+replay and races, faults, authentication, bounds and bucket budgets. The
+`cargo test -p gitcask-server --lib tls_tests` suite drives the production
+`ls-remote` and `fetch` paths against a local TLS origin with test-only addresses
+and CA trust. It covers 1, 18, 19 and 1024 branch tips, annotated tags, gzip
+negotiation, ref movement after pinning, error codes, certificate hostname
+verification, credential isolation and tunnel bounds and teardown.
+`cargo test -p gitcask-server --test sim` exercises the shared WAL crash,
+partition and replay protocol. `scripts/import-smoke.sh BASE` runs the
+standalone synthetic HTTP contract smoke.

@@ -185,7 +185,7 @@ export default function InitializeImportPage() {
             {
               term: 'External import',
               children:
-                'Public HTTPS on port 443, SHA-1 only, no credentials, query or fragment. DNS is pinned to public addresses and every redirect is refused.',
+                'Public HTTPS on port 443, SHA-1 only, no credentials, query or fragment. Git verifies TLS through a CONNECT tunnel pinned to public addresses and refuses redirects. The tunnel cannot enforce URL paths.',
             },
           ]}
         />
@@ -194,7 +194,7 @@ export default function InitializeImportPage() {
           rows={[
             [<code key="k">max_refs</code>, <code key="v">1024</code>, 'Heads and tags per snapshot'],
             [<code key="k">max_objects</code>, <code key="v">1000000</code>, 'Acquired historical objects'],
-            [<code key="k">max_bytes</code>, <code key="v">&quot;1 GiB&quot;</code>, 'External response bytes and output pack; also server.max_push_bytes'],
+            [<code key="k">max_bytes</code>, <code key="v">&quot;1 GiB&quot;</code>, 'Aggregate TLS bytes in both directions, and output pack size. server.max_push_bytes also applies.'],
             [<code key="k">resolve_timeout</code>, <code key="v">&quot;30s&quot;</code>, 'Refs and HEAD acquisition'],
             [<code key="k">timeout</code>, <code key="v">&quot;15m&quot;</code>, 'Bulk acquisition and validation, before the CAS'],
           ]}
@@ -203,8 +203,7 @@ export default function InitializeImportPage() {
 
       <Section id="errors" title="Errors">
         <p>
-          Non-503 errors are plain text. A 503 is retryable JSON with <code>Retry-After</code>: retry the identical
-          request.
+          A 503 is retryable JSON with <code>Retry-After</code>. Retry the identical request.
         </p>
         <SubSection title="Initialize">
           <SpecTable
@@ -227,6 +226,10 @@ export default function InitializeImportPage() {
           />
         </SubSection>
         <SubSection title="Import">
+          <p>
+            Acquisition errors return JSON with <code>error</code>, <code>retryable</code> and <code>message</code>.
+            If Git fails and a discovery probe confirms smart HTTP, the reason is <code>source_fetch_failed</code> (503).
+          </p>
           <SpecTable
             columns={['Status', 'Meaning']}
             rows={[
@@ -234,8 +237,8 @@ export default function InitializeImportPage() {
               ['401 / 403 / 404', 'Existing auth/permission/missing-repository contract'],
               ['409', 'Nonpristine, operation conflict, or pinned source unavailable'],
               ['413', 'JSON, refs, transfer, output pack or object bound exceeded'],
-              ['422', 'Empty/unborn source, LFS pointer history, or source requiring auth/redirect/dumb HTTP'],
-              ['503', 'Resolve busy, deadline, source DNS/transport, store/auth failure or drain; retry fixed request'],
+              ['422', 'Empty, unborn or shallow source, LFS pointer history, or an inaccessible, redirected or non-smart-HTTP source'],
+              ['503', 'Resolve busy, deadline, source transport or Git acquisition failure, store/auth failure or drain'],
             ]}
           />
         </SubSection>
