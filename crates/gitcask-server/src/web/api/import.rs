@@ -1,9 +1,13 @@
 //! Full-history pristine imports: immutable pin -> bulk acquisition -> WAL CAS.
 use super::{
-    import_transport::{self as transport, Relay},
+    import_transport::{self as transport, Source},
     write::{mutation_meta, open_write},
 };
-use crate::{AppState, error::ApiError, sse};
+use crate::{
+    AppState,
+    error::{ApiError, ImportFailure},
+    sse,
+};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -169,12 +173,10 @@ fn validate_snapshot(s: &ImportSnapshot, max_refs: usize) -> Result<(), ApiError
         }
     };
     if s.refs.len() > max_refs {
-        return Err(ApiError::PayloadTooLarge);
+        return Err(ApiError::Import(ImportFailure::TooLarge));
     }
     if s.head.oid.is_empty() {
-        return Err(ApiError::UnprocessableEntity(
-            "empty or unborn sources are unsupported".into(),
-        ));
+        return Err(ApiError::Import(ImportFailure::SourceEmpty));
     }
     let oid = |value: &str| -> Result<(), ApiError> {
         gitcask_git::validate_oid(value)?;
@@ -347,20 +349,9 @@ async fn resolve_source(
             snapshot_hash: String::new(),
         }
     } else {
-        let relay = Relay::start(&source, 4 * 1024 * 1024).await?;
+        let external = Source::open(&source, 4 * 1024 * 1024).await?;
         let scratch = tempfile::tempdir().map_err(|e| ApiError::Internal(e.to_string()))?;
-        let mut command = transport::git(scratch.path());
-        command.args([
-            "ls-remote",
-            "--symref",
-            &relay.url,
-            "HEAD",
-            "refs/heads/*",
-            "refs/tags/*",
-        ]);
-        let listing = transport::output(command, 1024 * 1024)
-            .await
-            .map_err(|error| relay.error(error))?;
+        let listing = external.list(scratch.path(), 1024 * 1024).await?;
         parse_listing(source, &listing)?
     };
     snapshot.snapshot_hash = snapshot_hash(&snapshot);
@@ -694,36 +685,19 @@ async fn acquire_pack(
             .import_pack_from_supervised(source.local().path(), Some(&tips), options.clone())
             .await
             .map_err(import_git_error)?
-            .ok_or_else(|| ApiError::UnprocessableEntity("empty source pack".into()))?;
+            .ok_or_else(|| ApiError::Import(ImportFailure::SourceEmpty))?;
         drop(guard);
     } else {
-        let relay = Relay::start(&snapshot.source, max_bytes).await?;
-        let mut command = transport::git(staging.path());
-        command.args([
-            "fetch",
-            "--stdin",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-recurse-submodules",
-            "--no-auto-maintenance",
-            &relay.url,
-        ]);
-        let refspecs = tips
-            .iter()
-            .enumerate()
-            .map(|(i, tip)| format!("{tip}:refs/import/{i}\n"))
-            .collect::<String>();
-        transport::output_input(command, 65536, Some(refspecs.as_bytes()))
-            .await
-            .map_err(|error| relay.error(error))?;
+        Source::open(&snapshot.source, max_bytes)
+            .await?
+            .fetch(staging.path(), &tips)
+            .await?;
     }
     require_pinned_objects(&staging, &tips).await?;
     let mut command = transport::git(staging.path());
     command.args(["rev-parse", "--is-shallow-repository"]);
     if transport::output(command, 64).await? != b"false\n" {
-        return Err(ApiError::UnprocessableEntity(
-            "shallow sources are unsupported; complete history is required".into(),
-        ));
+        return Err(ApiError::Import(ImportFailure::SourceShallow));
     }
     verify_connectivity(&staging, &tips).await?;
     reporter.notice("Checking every acquired historical object for LFS pointers and object limits");
@@ -766,9 +740,9 @@ async fn acquire_pack(
         .import_pack_from_supervised(staging.path(), Some(&tips), options)
         .await
         .map_err(import_git_error)?
-        .ok_or_else(|| ApiError::UnprocessableEntity("empty source pack".into()))?;
+        .ok_or_else(|| ApiError::Import(ImportFailure::SourceEmpty))?;
     if pack.object_count > state.cfg.import.max_objects {
-        return Err(ApiError::PayloadTooLarge);
+        return Err(ApiError::Import(ImportFailure::TooLarge));
     }
     // Closure was indexed with fsck in independent staging and repacked without
     // thinning or alternates; verify destination connectivity before CAS too.
@@ -792,9 +766,7 @@ async fn require_pinned_objects(local: &LocalRepo, tips: &[String]) -> Result<()
         .map_err(|_| ApiError::ImportUnavailable("invalid object probe".into()))?;
     for (tip, line) in tips.iter().zip(text.lines()) {
         if line == format!("{tip} missing") {
-            return Err(ApiError::Conflict(
-                "source_snapshot_unavailable: pinned object missing".into(),
-            ));
+            return Err(ApiError::Import(ImportFailure::SourceSnapshotUnavailable));
         }
     }
     if text.lines().count() != tips.len() {
@@ -829,10 +801,10 @@ fn import_git_error(error: gitcask_git::GitError) -> ApiError {
         gitcask_git::GitError::InvalidInput(message)
             if message.starts_with("pack exceeds max_bytes") =>
         {
-            ApiError::PayloadTooLarge
+            ApiError::Import(ImportFailure::TooLarge)
         }
         gitcask_git::GitError::MissingObject { .. } => {
-            ApiError::Conflict("source_snapshot_unavailable: pinned closure unavailable".into())
+            ApiError::Import(ImportFailure::SourceSnapshotUnavailable)
         }
         gitcask_git::GitError::Subprocess { .. } | gitcask_git::GitError::Io(_) => {
             ApiError::ImportUnavailable("Git acquisition failed; retry the fixed snapshot".into())
@@ -902,7 +874,7 @@ async fn scan_history_commands(
         }
         count += 1;
         if count > max_objects {
-            return Err(ApiError::PayloadTooLarge);
+            return Err(ApiError::Import(ImportFailure::TooLarge));
         }
         let fields: Vec<_> = line.split_whitespace().collect();
         let [oid, kind, size_text] = fields.as_slice() else {
@@ -926,10 +898,7 @@ async fn scan_history_commands(
         let mut blob = vec![0; size + 1];
         output.read_exact(&mut blob).await.map_err(io)?;
         if super::initialize::has_lfs_pointer_header(&blob) {
-            return Err(ApiError::UnprocessableEntity(
-                "Git LFS pointer in source history; full-history import does not copy LFS payloads"
-                    .into(),
-            ));
+            return Err(ApiError::Import(ImportFailure::SourceLfs));
         }
     }
     drop(input);
@@ -1073,7 +1042,7 @@ mod failure_classification_tests {
         )?;
         assert!(matches!(
             require_pinned_objects(&repo, &["a".repeat(40)]).await,
-            Err(ApiError::Conflict(_))
+            Err(ApiError::Import(ImportFailure::SourceSnapshotUnavailable))
         ));
         Ok(())
     }

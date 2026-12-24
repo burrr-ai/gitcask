@@ -293,8 +293,12 @@ pub async fn serve(state: Arc<AppState>, shutdown: impl Future<Output=()> + Send
 - `gitcask-git::LocalRepo::import_pack_from_supervised` uses normal bounded spool and idx/rev/pack
   adoption with async cancellable index-pack; import-owned process scopes retain acquisition/scratch
   through bounded termination verification before timeout unwind.
-- `gitcask-git::isolated_command(path)` clears inherited Git environment/config/helpers/hooks/protocols for
-  scratch Git acquisition. The shared `LocalRepo::import_pack_from` feeds normal index-pack ingestion.
+- `gitcask-git::isolated_command(path)` clears the inherited environment, sets an inert home directory,
+  and disables system/global config, helpers, hooks and network protocols. The shared
+  `LocalRepo::import_pack_from` feeds normal index-pack ingestion.
+- The server's external `Source` enables HTTPS for isolated Git and gives it a loopback CONNECT proxy
+  limited to one authority, pinned public addresses and an aggregate two-way TLS byte budget. Git owns
+  the HTTPS exchange. The failure-only discovery probe and stable reason codes are in [IMPORT.md](IMPORT.md).
 - `gitcask-wal::RepoHandle::refs_snapshot()` captures refs/HEAD under the existing publisher sync lock
   after freshness sync, with no additional bucket request.
 - `gitcask-wal::RepoHandle::revalidate_refs()` always performs refs-level freshness checking even with

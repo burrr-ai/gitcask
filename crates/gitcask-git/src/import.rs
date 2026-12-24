@@ -4,13 +4,16 @@ use crate::{GitError, IngestOptions, IngestedPack, LocalRepo};
 use std::{path::Path, process::Stdio};
 use tokio::io::AsyncWriteExt;
 
-/// Trusted host Git, with inherited configuration, hooks, helpers and protocols
-/// disabled. HTTP is permitted only for the server's scoped loopback relay.
+/// Trusted host Git with inherited configuration, hooks, helpers and network
+/// protocols disabled. The external import transport opts into scoped HTTPS.
 pub fn isolated_command(path: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");
     command
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        // libcurl reads $HOME/.netrc, falling back to the passwd entry when HOME
+        // is unset; an external source must never be offered host credentials.
+        .env("HOME", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -25,8 +28,6 @@ pub fn isolated_command(path: &Path) -> tokio::process::Command {
             "core.hooksPath=/dev/null",
             "-c",
             "protocol.allow=never",
-            "-c",
-            "protocol.http.allow=always",
             "-c",
             "http.followRedirects=false",
             "-c",
