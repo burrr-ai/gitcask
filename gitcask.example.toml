@@ -180,6 +180,6 @@ lock_wait_warn = "1s"             # WARN "lock wait" (lock, repo, wait_ms, reque
 [import]
 max_refs = 1024                         # 1..4096 heads/tags; snapshot JSON <= 1 MiB
 max_objects = 1000000                   # acquired historical objects; never publish above this
-max_bytes = "1 GiB"                    # external response bytes/output pack; also max_push_bytes
+max_bytes = "1 GiB"                    # aggregate external tunnel bytes and output pack; also max_push_bytes
 resolve_timeout = "30s"               # refs/HEAD acquisition deadline
 timeout = "15m"                       # bulk acquisition/validation deadline, before WAL CAS

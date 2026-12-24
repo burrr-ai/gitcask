@@ -6,8 +6,68 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+/// Why an import could not acquire its source. The code is a stable wire value
+/// (`docs/IMPORT.md`): platforms decide between retrying and giving up by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportFailure {
+    SourceNotAccessible,
+    SourceRedirected,
+    SourceNotSmartHttp,
+    SourceUnavailable,
+    SourceFetchFailed,
+    SourceSnapshotUnavailable,
+    SourceEmpty,
+    SourceShallow,
+    SourceLfs,
+    TooLarge,
+}
+
+impl ImportFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::SourceNotAccessible => "source_not_accessible",
+            Self::SourceRedirected => "source_redirected",
+            Self::SourceNotSmartHttp => "source_not_smart_http",
+            Self::SourceUnavailable => "source_unavailable",
+            Self::SourceFetchFailed => "source_fetch_failed",
+            Self::SourceSnapshotUnavailable => "source_snapshot_unavailable",
+            Self::SourceEmpty => "source_empty",
+            Self::SourceShallow => "source_shallow",
+            Self::SourceLfs => "source_lfs_unsupported",
+            Self::TooLarge => "import_too_large",
+        }
+    }
+    fn status(self) -> StatusCode {
+        match self {
+            Self::SourceUnavailable | Self::SourceFetchFailed => StatusCode::SERVICE_UNAVAILABLE,
+            Self::SourceSnapshotUnavailable => StatusCode::CONFLICT,
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            _ => StatusCode::UNPROCESSABLE_ENTITY,
+        }
+    }
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::SourceNotAccessible => "source is private, missing or requires credentials",
+            Self::SourceRedirected => "source redirects; use its canonical HTTPS Git URL",
+            Self::SourceNotSmartHttp => "source does not serve Git smart HTTP at this URL",
+            Self::SourceUnavailable => "source is temporarily unreachable; retry",
+            Self::SourceFetchFailed => {
+                "source is reachable but Git acquisition failed; retry the fixed snapshot"
+            }
+            Self::SourceSnapshotUnavailable => "a pinned source object is no longer available",
+            Self::SourceEmpty => "empty or unborn sources are unsupported",
+            Self::SourceShallow => "shallow sources are unsupported; complete history is required",
+            Self::SourceLfs => {
+                "source history contains Git LFS pointers; import does not copy LFS payloads"
+            }
+            Self::TooLarge => "source exceeds the configured import limits",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ApiError {
+    Import(ImportFailure),
     NotFound(String),
     BadRequest(String),
     Unauthorized,
@@ -26,12 +86,14 @@ pub enum ApiError {
 impl ApiError {
     pub fn status(&self) -> StatusCode {
         match self {
+            ApiError::Import(failure) => failure.status(),
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
             ApiError::Forbidden => StatusCode::FORBIDDEN,
-            ApiError::IntrospectionUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-            ApiError::ImportUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::IntrospectionUnavailable | ApiError::ImportUnavailable(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -59,6 +121,7 @@ impl ApiError {
     /// The plain-text body / SSE `error` packet message.
     pub fn message(&self) -> String {
         match self {
+            ApiError::Import(failure) => format!("{}: {}", failure.code(), failure.message()),
             ApiError::NotFound(m) => format!("not found: {m}"),
             ApiError::BadRequest(m) => format!("bad request: {m}"),
             ApiError::Unauthorized => "unauthorized".to_string(),
@@ -92,7 +155,17 @@ impl IntoResponse for ApiError {
         if status.is_server_error() {
             tracing::warn!(status = status.as_u16(), error = %msg, "request failed");
         }
-        let mut resp = if status == StatusCode::SERVICE_UNAVAILABLE {
+        let mut resp = if let Self::Import(failure) = &self {
+            (
+                status,
+                axum::Json(serde_json::json!({
+                    "error": failure.code(),
+                    "retryable": status == StatusCode::SERVICE_UNAVAILABLE,
+                    "message": failure.message(),
+                })),
+            )
+                .into_response()
+        } else if status == StatusCode::SERVICE_UNAVAILABLE {
             (
                 status,
                 [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -189,6 +262,35 @@ mod tests {
             ApiError::from(crate::auth::AuthError::NotFound).status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn import_failures_carry_a_stable_code_and_say_whether_to_retry() {
+        for (failure, status, code, retryable) in [
+            (
+                ImportFailure::SourceNotAccessible,
+                422,
+                "source_not_accessible",
+                false,
+            ),
+            (
+                ImportFailure::SourceFetchFailed,
+                503,
+                "source_fetch_failed",
+                true,
+            ),
+            (ImportFailure::TooLarge, 413, "import_too_large", false),
+        ] {
+            let response = ApiError::Import(failure).into_response();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers().contains_key("retry-after"), retryable);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], code);
+            assert_eq!(body["retryable"], retryable);
+        }
     }
 
     #[test]

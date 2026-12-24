@@ -162,6 +162,24 @@ meaning are defined in [INTEGRITY](INTEGRITY.md) only.
 - A store failure after the git sideband stream has started cannot change the HTTP status and may end as a
   pkt-line error. Judge git client failures and server store logs together.
 
+### An external import fails
+
+Check the response reason code or the terminal SSE error. For
+`source_unavailable`, check source reachability, TLS and rate limits.
+With `source_fetch_failed`, discovery identified a smart-HTTP source but the
+Git command failed. Retry the persisted snapshot for either 503 and honor
+`Retry-After`. With `source_redirected`, resolve the canonical URL.
+The full reason table is in [IMPORT.md](IMPORT.md#preservation-boundaries-and-bounds).
+
+Search for `external import source failed` on the instance running the task.
+`source_host` identifies the host. `phase` is `resolve` or `fetch` and `tips` is
+the count of requested pinned objects for a fetch. `bytes` counts bytes
+admitted by the tunnel budget. `discovery_status` is the HTTP status of the
+failure probe when it got a response. `git_exit` records the Git exit code
+when available. `git_stderr` contains up to the last 1024 bytes of Git stderr
+before escaping. `error` records the classified error. DNS failures before
+Git starts can return `source_unavailable` without this log entry.
+
 ### A push succeeded but the ref is not visible on another instance
 
 This is not eventual consistency to be tolerated — in the default configuration it is a correctness bug. But

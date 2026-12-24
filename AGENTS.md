@@ -426,6 +426,15 @@ Decision identifiers are stable; gaps in the numbering are intentional.
   is the comwit UI template's tokens and components (`site/design.md`). No crate, config key, route or
   bucket request changes.
 
+- **D55** **External imports let Git speak HTTPS through a pinned CONNECT tunnel** (2026-12-24).
+  A per-acquisition loopback listener permits only the source authority and dials the vetted public
+  addresses. Its shared limit counts both directions of TLS traffic, and dropping the acquisition closes
+  its connections. Git verifies TLS, refuses redirects and carries its own smart-HTTP negotiation,
+  including gzip. The tunnel cannot enforce encrypted URL paths. Git runs with an inert home and isolated
+  configuration. On Git failure, a credential-free discovery probe to the pinned source can explain the
+  stable reason code. Git stderr is operator-only and does not determine classification. Bucket request
+  counts are unchanged. See [docs/IMPORT.md](docs/IMPORT.md).
+
 - **D56** **Introspect opaque tokens for one repository at a time** (2026-12-24; extends D47).
   Repository checks POST `{"token":"…","repository":"<owner>/<repo>"}`. The repository is lowercased
   with its trailing `.git` removed. Authentication-only routes and permission checks whose name fails
